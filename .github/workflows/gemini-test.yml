@@ -9,6 +9,8 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+
     steps:
       - name: Test Gemini AI
         env:
@@ -20,6 +22,7 @@ jobs:
           import urllib.error
           import json
           import os
+          import time
 
           key = os.environ["GEMINI_KEY"].strip()
           webhook = os.environ["WEBHOOK"].strip()
@@ -27,43 +30,102 @@ jobs:
           if not key:
               raise SystemExit("Gemini API key missing")
 
-          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"
+          models = [
+              "gemini-3.5-flash-lite",
+              "gemini-3.1-flash-lite",
+              "gemini-2.5-flash-lite",
+              "gemini-2.5-flash"
+          ]
 
           payload = {
               "contents": [{
                   "parts": [{
-                      "text": "Ответь на русском: Gemini AI успешно подключён к TradeAI."
+                      "text": "Кратко ответь на русском языке: нейросеть успешно подключена к торговому аналитику TradeAI."
                   }]
-              }]
+              }],
+              "generationConfig": {
+                  "maxOutputTokens": 256
+              }
           }
 
-          req = urllib.request.Request(
-              url,
-              data=json.dumps(payload).encode(),
-              headers={
-                  "Content-Type": "application/json",
-                  "x-goog-api-key": key
-              }
-          )
+          answer = None
+          active_model = None
 
-          try:
-              result = json.load(
-                  urllib.request.urlopen(req, timeout=60)
+          for model in models:
+
+              print(f"Testing model: {model}")
+
+              url = (
+                  "https://generativelanguage.googleapis.com"
+                  "/v1beta/models/" + model + ":generateContent"
               )
-          except urllib.error.HTTPError as e:
-              raise SystemExit(f"Gemini HTTP error: {e.code}")
-          except Exception as e:
-              raise SystemExit(type(e).__name__)
 
-          text = " ".join(
-              p["text"]
-              for p in result["candidates"][0]["content"]["parts"]
-              if "text" in p and not p.get("thought")
+              for attempt in range(2):
+
+                  req = urllib.request.Request(
+                      url,
+                      data=json.dumps(payload).encode(),
+                      headers={
+                          "Content-Type": "application/json",
+                          "x-goog-api-key": key
+                      }
+                  )
+
+                  try:
+                      result = json.load(
+                          urllib.request.urlopen(req, timeout=40)
+                      )
+
+                      parts = result["candidates"][0]["content"]["parts"]
+
+                      answer = " ".join(
+                          p["text"]
+                          for p in parts
+                          if "text" in p and not p.get("thought")
+                      ).strip()
+
+                      if answer:
+                          active_model = model
+                          break
+
+                      print("Empty AI response")
+
+                  except urllib.error.HTTPError as e:
+
+                      print(f"{model}: HTTP {e.code}")
+
+                      if e.code in [401, 403]:
+                          raise SystemExit("Check Gemini API permissions")
+
+                      if e.code in [400, 404, 429]:
+                          break
+
+                      if e.code in [500, 502, 503, 504]:
+                          if attempt == 0:
+                              time.sleep(10)
+                          continue
+
+                      break
+
+                  except Exception as e:
+                      print(type(e).__name__)
+
+              if answer and active_model:
+                  break
+
+          if not answer or not active_model:
+              raise SystemExit("All Gemini models unavailable")
+
+          message = (
+              "🤖 **TRADEAI V3 — AI CONNECTED**\n\n"
+              f"Модель: {active_model}\n\n"
+              f"{answer[:1500]}\n\n"
+              "✅ Подключение нейросети успешно!"
           )
 
           data = json.dumps({
               "username": "TradeAI V3 AI",
-              "content": "🤖 **GEMINI AI TEST**\n\n" + text[:1700],
+              "content": message,
               "allowed_mentions": {"parse": []}
           }).encode("utf-8")
 
@@ -81,5 +143,5 @@ jobs:
           except Exception:
               raise SystemExit("Discord delivery failed")
 
-          print("Gemini AI connected successfully")
+          print(f"SUCCESS: {active_model}")
           PY
