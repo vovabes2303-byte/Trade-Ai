@@ -2,72 +2,250 @@ name: TradeAI Analyst
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '*/5 * * * *'
 
 permissions:
   contents: read
 
+concurrency:
+  group: tradeai
+  cancel-in-progress: false
+
 jobs:
   analysis:
     runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
-      - name: Test TradeAI
+      - name: Market Analysis
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
           python3 - <<'PY'
           import urllib.request
-          import urllib.error
+          import urllib.parse
           import json
           import os
+          import statistics
+          from datetime import datetime, timezone
 
           webhook = os.environ["WEBHOOK"].strip()
+          coins = ["BTC", "ETH", "SOL"]
+          frames = ["5m", "15m", "1H", "4H", "1Dutc"]
+          fee = 0.001
+          balance = 5000
+          risk = 0.005
 
-          if not webhook.startswith("https://discord.com/api/webhooks/"):
-              raise SystemExit("Invalid Discord webhook")
+          def fetch(coin, frame):
+              params = urllib.parse.urlencode({
+                  "instId": coin + "-USDT",
+                  "bar": frame,
+                  "limit": 300
+              })
+              url = "https://www.okx.com/api/v5/market/candles?" + params
+              req = urllib.request.Request(
+                  url, headers={"User-Agent": "Mozilla/5.0"}
+              )
+              result = json.load(
+                  urllib.request.urlopen(req, timeout=15)
+              )
+              if result.get("code") != "0":
+                  raise ValueError("OKX API error")
+              rows = [r for r in result["data"] if r[8] == "1"]
+              rows.sort(key=lambda r: int(r[0]))
+              if len(rows) < 200:
+                  raise ValueError("Insufficient candles")
+              return [[float(x) for x in r[:6]] for r in rows]
 
-          def send_discord(message):
-              data = json.dumps({
+          def ema(values, period):
+              k = 2 / (period + 1)
+              result = [values[0]]
+              for value in values[1:]:
+                  result.append(value*k + result[-1]*(1-k))
+              return result
+
+          def rsi(values, period=14):
+              changes = [
+                  values[i]-values[i-1]
+                  for i in range(1,len(values))
+              ]
+              gains = [max(x,0) for x in changes]
+              losses = [max(-x,0) for x in changes]
+              g = statistics.mean(gains[:period])
+              l = statistics.mean(losses[:period])
+              for i in range(period,len(changes)):
+                  g = (g*(period-1)+gains[i])/period
+                  l = (l*(period-1)+losses[i])/period
+              if l == 0:
+                  return 100 if g > 0 else 50
+              return 100-100/(1+g/l)
+
+          def analyze(rows):
+              c = [r[4] for r in rows]
+              h = [r[2] for r in rows]
+              l = [r[3] for r in rows]
+              v = [r[5] for r in rows]
+
+              e20 = ema(c,20)[-1]
+              e50 = ema(c,50)[-1]
+              e200 = ema(c,200)[-1]
+
+              macd = [
+                  a-b for a,b in
+                  zip(ema(c,12),ema(c,26))
+              ]
+              signal = ema(macd,9)[-1]
+
+              tr = [
+                  max(h[i]-l[i],
+                  abs(h[i]-c[i-1]),
+                  abs(l[i]-c[i-1]))
+                  for i in range(1,len(c))
+              ]
+              atr = statistics.mean(tr[-14:])
+
+              trend = "Боковой"
+              if c[-1] > e20 > e50 > e200:
+                  trend = "Бычий"
+              elif c[-1] < e20 < e50 < e200:
+                  trend = "Медвежий"
+
+              avg_volume = statistics.mean(v[-21:-1])
+
+              return {
+                  "price": c[-1],
+                  "trend": trend,
+                  "rsi": rsi(c),
+                  "macd": macd[-1]-signal,
+                  "atr": atr,
+                  "ema20": e20,
+                  "support": min(l[-21:-1]),
+                  "resistance": max(h[-21:-1]),
+                  "volume": v[-1]/avg_volume if avg_volume else 0,
+                  "time": rows[-1][0]
+              }
+
+          def send(message):
+              payload = json.dumps({
                   "username": "TradeAI Analyst",
                   "content": message,
                   "allowed_mentions": {"parse": []}
               }).encode("utf-8")
-
-              request = urllib.request.Request(
+              req = urllib.request.Request(
                   webhook,
-                  data=data,
+                  data=payload,
                   headers={
                       "Content-Type": "application/json",
                       "User-Agent": "TradeAI/1.0"
                   }
               )
-
               try:
-                  with urllib.request.urlopen(request, timeout=20) as response:
-                      print("Discord connected successfully")
-              except urllib.error.HTTPError as e:
-                  raise SystemExit(f"Discord HTTP error: {e.code}")
-              except Exception as e:
-                  raise SystemExit(f"Discord error: {type(e).__name__}")
-
-          send_discord("✅ TradeAI успешно подключён к Discord!")
-
-          message = "📊 **TRADEAI — MARKET UPDATE**\n\n"
-
-          for coin in ["BTC", "ETH", "SOL"]:
-              url = "https://www.okx.com/api/v5/market/ticker?instId=" + coin + "-USDT"
-              request = urllib.request.Request(
-                  url,
-                  headers={"User-Agent": "Mozilla/5.0"}
-              )
-              try:
-                  result = json.load(urllib.request.urlopen(request, timeout=20))
-                  price = float(result["data"][0]["last"])
-                  message += f"**{coin}/USDT:** ${price:,.2f}\n"
-              except urllib.error.HTTPError as e:
-                  message += f"{coin}: HTTP {e.code}\n"
+                  urllib.request.urlopen(req,timeout=20).close()
               except Exception:
-                  message += f"{coin}: Data unavailable\n"
+                  raise SystemExit("Discord delivery failed")
 
-          send_discord(message)
-          print("TradeAI test completed")
+          now = datetime.now(timezone.utc)
+          manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+          signals = 0
+          errors = 0
+
+          for coin in coins:
+              try:
+                  data = {
+                      frame: analyze(fetch(coin,frame))
+                      for frame in frames
+                  }
+
+                  m = data["5m"]
+                  price = m["price"]
+                  score = 0
+
+                  if data["1Dutc"]["trend"] == "Бычий":
+                      score += 15
+                  if data["4H"]["trend"] == "Бычий":
+                      score += 20
+                  if data["1H"]["trend"] == "Бычий":
+                      score += 20
+                  if data["15m"]["trend"] == "Бычий":
+                      score += 15
+                  if m["trend"] == "Бычий":
+                      score += 10
+                  if 45 <= m["rsi"] <= 65:
+                      score += 10
+                  if m["macd"] > 0:
+                      score += 5
+                  if m["volume"] >= 1.2:
+                      score += 5
+
+                  stop = min(
+                      m["support"],
+                      price-1.5*m["atr"]
+                  )
+
+                  loss = price-stop+fee*(price+stop)
+                  target = (price*(1+fee)+2*loss)/(1-fee)
+
+                  rr = (
+                      target-price-fee*(price+target)
+                  )/loss if loss > 0 else 0
+
+                  quantity = min(
+                      balance*risk/loss,
+                      balance/(price*(1+fee))
+                  ) if loss > 0 else 0
+
+                  fresh = now.timestamp()-m["time"]/1000 < 900
+
+                  valid = (
+                      score >= 80
+                      and stop > 0
+                      and loss > 0
+                      and rr >= 1.99
+                      and m["resistance"] >= target
+                      and fresh
+                  )
+
+                  status = "🟢 LONG — ДЕМО" if valid else "🟡 NO TRADE"
+
+                  message = f"**TRADEAI | {coin}/USDT**\n"
+                  message += f"**{status}**\n\n"
+                  message += f"Цена закрытия M5: {price:.4f}\n"
+
+                  for frame in frames:
+                      message += f"{frame}: {data[frame]['trend']}\n"
+
+                  message += f"\nRSI M5: {m['rsi']:.1f}\n"
+                  message += f"ATR: {m['atr']:.4f}\n"
+                  message += f"Объём: {m['volume']:.2f}x\n"
+                  message += f"Поддержка: {m['support']:.4f}\n"
+                  message += f"Сопротивление: {m['resistance']:.4f}\n"
+                  message += f"Оценка: {score}/100\n"
+
+                  if valid:
+                      signals += 1
+                      message += f"\nУчебный вход: {price:.4f}\n"
+                      message += f"Stop Loss: {stop:.4f}\n"
+                      message += f"Take Profit: {target:.4f}\n"
+                      message += f"R/R: 1:{rr:.2f}\n"
+                      message += f"Размер позиции: {quantity*price:.2f} USDT\n"
+                  else:
+                      message += "\nУсловия входа не подтверждены.\n"
+
+                  message += f"\n{now:%d.%m.%Y %H:%M} UTC"
+                  message += "\nЭкспериментальная стратегия. Только демо."
+
+                  print(f"{coin}: {status}, score {score}")
+
+                  if manual or valid:
+                      send(message)
+
+              except Exception as e:
+                  errors += 1
+                  print(f"{coin}: {type(e).__name__}")
+                  if manual:
+                      send(f"{coin}: данные недоступны")
+
+          print(f"Signals: {signals}, errors: {errors}")
+          if errors:
+              raise SystemExit("Market data errors")
           PY
