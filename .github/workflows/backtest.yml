@@ -1,0 +1,617 @@
+name: TradeAI V5 Backtesting
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backtest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Historical Backtesting
+        env:
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          import urllib.parse
+          import json
+          import os
+          import time
+          import statistics
+          import bisect
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+
+          WEBHOOK = os.environ["WEBHOOK"]
+          COINS = ["BTC", "ETH", "SOL"]
+          PERIODS = [30, 90, 180]
+
+          FRAMES = {
+              "5m": 300,
+              "15m": 900,
+              "1H": 3600,
+              "4H": 14400,
+              "1Dutc": 86400
+          }
+
+          INITIAL = 5000
+          RISK = 0.005
+          DAILY_LIMIT = 0.03
+          FEE = 0.001
+          SLIPPAGE = 0.0005
+
+          END = int(time.time()) * 1000
+
+          def send(text):
+              payload = json.dumps({
+                  "username": "TradeAI V5 Backtest",
+                  "content": text[:1950],
+                  "allowed_mentions": {"parse": []}
+              }).encode()
+
+              req = urllib.request.Request(
+                  WEBHOOK,
+                  data=payload,
+                  headers={
+                      "Content-Type": "application/json",
+                      "User-Agent": "TradeAI/5.0"
+                  }
+              )
+
+              try:
+                  urllib.request.urlopen(
+                      req, timeout=20
+                  ).close()
+              except Exception:
+                  raise SystemExit("Discord delivery failed")
+
+          def fetch_history(coin, frame):
+              seconds = FRAMES[frame]
+
+              start = END - (
+                  180*86400 + 300*seconds
+              )*1000
+
+              cursor = END
+              records = {}
+
+              while cursor > start:
+
+                  params = urllib.parse.urlencode({
+                      "instId": coin+"-USDT",
+                      "bar": frame,
+                      "limit": 100,
+                      "after": cursor
+                  })
+
+                  url = (
+                      "https://www.okx.com/api/v5/market/history-candles?"
+                      + params
+                  )
+
+                  req = urllib.request.Request(
+                      url,
+                      headers={"User-Agent":"Mozilla/5.0"}
+                  )
+
+                  result = None
+
+                  for attempt in range(3):
+                      try:
+                          result = json.load(
+                              urllib.request.urlopen(
+                                  req, timeout=20
+                              )
+                          )
+
+                          if result.get("code") == "0":
+                              break
+
+                      except Exception:
+                          pass
+
+                      time.sleep(2**attempt)
+
+                  if not result or result.get("code") != "0":
+                      raise ValueError("Historical API error")
+
+                  page = result.get("data", [])
+
+                  if not page:
+                      break
+
+                  oldest = min(int(r[0]) for r in page)
+
+                  for r in page:
+                      if r[8] == "1":
+                          records[int(r[0])] = [
+                              float(x) for x in r[:6]
+                          ]
+
+                  if oldest >= cursor:
+                      break
+
+                  cursor = oldest
+                  time.sleep(0.23)
+
+              rows = [
+                  records[k] for k in sorted(records)
+              ]
+
+              if len(rows) < 300:
+                  raise ValueError("Insufficient history")
+
+              print(f"{coin} {frame}: {len(rows)} candles")
+
+              return rows
+
+          def ema(values, n):
+              k = 2/(n+1)
+              out = [values[0]]
+
+              for x in values[1:]:
+                  out.append(x*k+out[-1]*(1-k))
+
+              return out
+
+          def rsi(c,n=14):
+              delta = [
+                  c[i]-c[i-1]
+                  for i in range(1,len(c))
+              ]
+
+              gains = [max(x,0) for x in delta]
+              losses = [max(-x,0) for x in delta]
+
+              g = statistics.mean(gains[:n])
+              l = statistics.mean(losses[:n])
+
+              for i in range(n,len(delta)):
+                  g = (g*(n-1)+gains[i])/n
+                  l = (l*(n-1)+losses[i])/n
+
+              if l == 0:
+                  return 100 if g else 50
+
+              return 100-100/(1+g/l)
+
+          def analyze(rows):
+              h = [r[2] for r in rows]
+              l = [r[3] for r in rows]
+              c = [r[4] for r in rows]
+              v = [r[5] for r in rows]
+
+              e20 = ema(c,20)[-1]
+              e50 = ema(c,50)[-1]
+              e200 = ema(c,200)[-1]
+
+              trend = 0
+
+              if c[-1]>e20>e50>e200:
+                  trend = 1
+              elif c[-1]<e20<e50<e200:
+                  trend = -1
+
+              macd = [
+                  a-b for a,b in
+                  zip(ema(c,12),ema(c,26))
+              ]
+
+              hist = macd[-1]-ema(macd,9)[-1]
+
+              tr = [
+                  max(
+                      h[i]-l[i],
+                      abs(h[i]-c[i-1]),
+                      abs(l[i]-c[i-1])
+                  )
+                  for i in range(1,len(c))
+              ]
+
+              atr = statistics.mean(tr[-14:])
+
+              highs = []
+              lows = []
+
+              for i in range(len(c)-80,len(c)-3):
+                  if h[i] == max(h[i-3:i+4]):
+                      highs.append(h[i])
+                  if l[i] == min(l[i-3:i+4]):
+                      lows.append(l[i])
+
+              structure = False
+              bos = False
+
+              if len(highs)>=2 and len(lows)>=2:
+                  structure = (
+                      highs[-1]>highs[-2]
+                      and lows[-1]>lows[-2]
+                  )
+
+                  bos = c[-2]<=highs[-1]<c[-1]
+
+              support = min(l[-21:-1])
+              resistance = max(h[-21:-1])
+
+              sweep = (
+                  l[-1]<support
+                  and c[-1]>support
+              )
+
+              avg = statistics.mean(v[-21:-1])
+
+              return {
+                  "trend":trend,
+                  "price":c[-1],
+                  "rsi":rsi(c),
+                  "atr":atr,
+                  "macd":hist,
+                  "structure":structure,
+                  "bos":bos,
+                  "sweep":sweep,
+                  "support":support,
+                  "resistance":resistance,
+                  "volume":v[-1]/avg if avg else 0
+              }
+
+          send(
+              "🔬 **TRADEAI V5 — BACKTEST STARTED**\n"
+              "BTC, ETH, SOL\n"
+              "Периоды: 30, 90 и 180 дней.\n"
+              "Загрузка исторических данных OKX."
+          )
+
+          history = {}
+          timestamps = {}
+          cache = {}
+
+          for coin in COINS:
+              history[coin] = {}
+              timestamps[coin] = {}
+
+              for frame in FRAMES:
+                  rows = fetch_history(coin,frame)
+                  history[coin][frame] = rows
+
+                  timestamps[coin][frame] = [
+                      int(r[0])+FRAMES[frame]*1000
+                      for r in rows
+                  ]
+
+          def snapshot(coin,frame,t):
+              times = timestamps[coin][frame]
+              end = bisect.bisect_right(times,t)
+
+              if end<299:
+                  return None
+
+              key = (coin,frame,end)
+
+              if key not in cache:
+                  rows = history[coin][frame]
+                  cache[key] = analyze(
+                      rows[max(0,end-299):end]
+                  )
+
+              return cache[key]
+
+          def backtest(days):
+
+              start = END-days*86400000
+
+              cash = INITIAL
+              positions = {}
+              pending = {}
+              trades = []
+
+              peak = INITIAL
+              max_dd = 0
+              day = None
+              day_start = INITIAL
+              day_losses = 0
+              prices = {}
+
+              timeline = {}
+
+              for coin in COINS:
+                  for r in history[coin]["5m"]:
+                      ts = int(r[0])
+
+                      if start<=ts and ts+300000<=END:
+                          timeline.setdefault(ts,{})[coin] = r
+
+              if not timeline:
+                  raise ValueError("No test data")
+
+              expected = days*288
+              coverage = {
+                  coin:sum(
+                      coin in batch
+                      for batch in timeline.values()
+                  )/expected
+                  for coin in COINS
+              }
+
+              if min(coverage.values())<0.98:
+                  raise ValueError("Incomplete history")
+
+              def equity():
+                  return cash+sum(
+                      p["qty"]*prices.get(coin,p["entry"])
+                      *(1-SLIPPAGE)*(1-FEE)
+                      for coin,p in positions.items()
+                  )
+
+              for ts,batch in sorted(timeline.items()):
+
+                  date = datetime.fromtimestamp(
+                      ts/1000,timezone.utc
+                  ).astimezone(
+                      ZoneInfo("Europe/Paris")
+                  ).date()
+
+                  if date != day:
+                      day = date
+                      day_start = equity()
+                      day_losses = 0
+
+                  for coin,row in batch.items():
+                      prices[coin] = row[1]
+
+                  for coin,row in batch.items():
+
+                      signal = pending.pop(coin,None)
+
+                      if not signal:
+                          continue
+
+                      if ts != signal["time"]:
+                          continue
+
+                      if coin in positions:
+                          continue
+
+                      if len(positions)>=3:
+                          continue
+
+                      entry = row[1]*(1+SLIPPAGE)
+                      stop = signal["stop"]
+                      buy = entry*(1+FEE)
+
+                      loss = buy-stop*(1-SLIPPAGE)*(1-FEE)
+
+                      if loss<=0 or stop>=entry:
+                          continue
+
+                      target = (
+                          buy+2*loss
+                      )/((1-SLIPPAGE)*(1-FEE))
+
+                      if target>signal["resistance"]:
+                          continue
+
+                      capital = equity()
+
+                      open_risk = sum(
+                          p["risk"]
+                          for p in positions.values()
+                      )
+
+                      budget = min(
+                          capital*RISK,
+                          day_start*DAILY_LIMIT
+                          -day_losses-open_risk,
+                          capital*0.015-open_risk
+                      )
+
+                      if budget<=0:
+                          continue
+
+                      qty = min(
+                          budget/loss,
+                          cash/buy
+                      )
+
+                      if qty*entry<10:
+                          continue
+
+                      cost = qty*buy
+                      cash -= cost
+
+                      positions[coin] = {
+                          "entry":entry,
+                          "stop":stop,
+                          "target":target,
+                          "qty":qty,
+                          "cost":cost,
+                          "risk":qty*loss
+                      }
+
+                  for coin,row in batch.items():
+
+                      prices[coin] = row[4]
+
+                      if coin not in positions:
+                          continue
+
+                      p = positions[coin]
+                      _,o,h,l,c,v = row
+
+                      exit_price = None
+
+                      if l<=p["stop"]:
+                          exit_price = (
+                              min(o,p["stop"])
+                              *(1-SLIPPAGE)
+                          )
+
+                      elif h>=p["target"]:
+                          exit_price = (
+                              p["target"]
+                              *(1-SLIPPAGE)
+                          )
+
+                      if exit_price is not None:
+
+                          proceeds = (
+                              p["qty"]*exit_price
+                              *(1-FEE)
+                          )
+
+                          pnl = proceeds-p["cost"]
+                          cash += proceeds
+
+                          if pnl<0:
+                              day_losses += abs(pnl)
+
+                          trades.append({
+                              "coin":coin,
+                              "pnl":pnl
+                          })
+
+                          del positions[coin]
+
+                  capital = equity()
+                  peak = max(peak,capital)
+
+                  max_dd = max(
+                      max_dd,
+                      (peak-capital)/peak*100
+                  )
+
+                  t = ts+300000
+
+                  for coin in batch:
+
+                      if coin in positions:
+                          continue
+
+                      d = {
+                          frame:snapshot(coin,frame,t)
+                          for frame in FRAMES
+                      }
+
+                      if any(x is None for x in d.values()):
+                          continue
+
+                      m = d["5m"]
+
+                      weights = {
+                          "1Dutc":10,
+                          "4H":15,
+                          "1H":20,
+                          "15m":15,
+                          "5m":10
+                      }
+
+                      score = sum(
+                          w for f,w in weights.items()
+                          if d[f]["trend"]==1
+                      )
+
+                      score += 5*int(m["structure"])
+                      score += 5*int(45<=m["rsi"]<=65)
+                      score += 5*int(m["macd"]>0)
+                      score += 5*int(m["volume"]>=1.2)
+                      score += 5*int(m["bos"])
+                      score += 5*int(m["sweep"])
+
+                      price = m["price"]
+                      stop = min(
+                          m["support"],
+                          price-1.5*m["atr"]
+                      )
+
+                      buy = price*(1+SLIPPAGE)*(1+FEE)
+
+                      loss = (
+                          buy-stop*(1-SLIPPAGE)*(1-FEE)
+                      )
+
+                      target = (
+                          buy+2*loss
+                      )/((1-SLIPPAGE)*(1-FEE))
+
+                      if (
+                          score>=80
+                          and d["1H"]["trend"]==1
+                          and stop>0
+                          and loss>0
+                          and target<=m["resistance"]
+                      ):
+                          pending[coin] = {
+                              "time":t,
+                              "stop":stop,
+                              "resistance":m["resistance"]
+                          }
+
+              capital = equity()
+
+              wins = [x["pnl"] for x in trades if x["pnl"]>0]
+              losses = [x["pnl"] for x in trades if x["pnl"]<0]
+
+              count = len(trades)
+
+              wr = len(wins)/count*100 if count else 0
+
+              pf = (
+                  f"{sum(wins)/abs(sum(losses)):.2f}"
+                  if losses else "N/A"
+              )
+
+              avg = (
+                  sum(x["pnl"] for x in trades)/count
+                  if count else 0
+              )
+
+              msg = (
+                  f"📊 **TRADEAI V5 — {days} ДНЕЙ**\n\n"
+                  f"Старт: {INITIAL:.2f} USDT\n"
+                  f"Капитал: {capital:.2f} USDT\n"
+                  f"Результат: {capital-INITIAL:+.2f} USDT\n"
+                  f"Доходность: {(capital/INITIAL-1)*100:+.2f}%\n\n"
+                  f"Закрыто сделок: {count}\n"
+                  f"Прибыльных: {len(wins)}\n"
+                  f"Убыточных: {len(losses)}\n"
+                  f"Win Rate: {wr:.2f}%\n"
+                  f"Profit Factor: {pf}\n"
+                  f"Средний PnL: {avg:+.2f} USDT\n"
+                  f"Макс. просадка: {max_dd:.2f}%\n"
+                  f"Незакрытые позиции: {len(positions)}\n\n"
+              )
+
+              for coin in COINS:
+                  result = sum(
+                      x["pnl"] for x in trades
+                      if x["coin"]==coin
+                  )
+                  msg += f"{coin}: {result:+.2f} USDT\n"
+
+              msg += "\nИсторическая симуляция."
+              msg += "\nНе гарантия будущей прибыли."
+
+              send(msg)
+
+          try:
+              for days in PERIODS:
+                  backtest(days)
+
+              send(
+                  "✅ **TRADEAI V5 — BACKTEST COMPLETE**\n"
+                  "Историческое тестирование завершено."
+              )
+
+          except Exception as e:
+              print(type(e).__name__)
+              send(
+                  "❌ Backtest не завершён: "
+                  +str(e)[:200]
+              )
+              raise SystemExit("Backtest failed")
+
+          PY
