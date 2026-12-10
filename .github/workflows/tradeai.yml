@@ -40,9 +40,10 @@ jobs:
 
           try:
               result = json.load(urllib.request.urlopen(url, data=data, timeout=20))
-          except Exception:
-              raise SystemExit("Telegram connection failed")
-
+          except urllib.error.HTTPError as e:
+    raise SystemExit(f"Telegram HTTP error: {e.code}")
+except Exception as e:
+    raise SystemExit(f"Telegram error: {type(e).__name__}")
           if not result.get("ok"):
               raise SystemExit("Telegram delivery failed")
 
