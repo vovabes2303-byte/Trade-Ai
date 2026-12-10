@@ -1,4 +1,4 @@
-name: TradeAI Analyst V2
+name: TradeAI Analyst V3
 
 on:
   workflow_dispatch:
@@ -15,27 +15,39 @@ concurrency:
 jobs:
   analysis:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
+
     steps:
-      - name: Advanced Market Analysis
+      - name: AI Market Analysis
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           python3 - <<'PY'
           import urllib.request
           import urllib.parse
+          import urllib.error
           import json
           import os
           import statistics
+          import time
           from datetime import datetime, timezone
           from zoneinfo import ZoneInfo
 
           WEBHOOK = os.environ["WEBHOOK"].strip()
+          GEMINI_KEY = os.environ["GEMINI_KEY"].strip()
+
           COINS = ["BTC", "ETH", "SOL"]
           FRAMES = ["5m", "15m", "1H", "4H", "1Dutc"]
           BALANCE = 5000
           RISK = 0.005
           FEE = 0.001
+
+          MODELS = [
+              "gemini-3.5-flash-lite",
+              "gemini-3.1-flash-lite",
+              "gemini-2.5-flash-lite"
+          ]
 
           def fetch(coin, frame):
               params = urllib.parse.urlencode({
@@ -43,22 +55,31 @@ jobs:
                   "bar": frame,
                   "limit": 300
               })
+
               url = "https://www.okx.com/api/v5/market/candles?" + params
+
               req = urllib.request.Request(
-                  url, headers={"User-Agent": "Mozilla/5.0"}
+                  url,
+                  headers={"User-Agent": "Mozilla/5.0"}
               )
+
               result = json.load(
                   urllib.request.urlopen(req, timeout=15)
               )
+
               if result.get("code") != "0":
                   raise ValueError("OKX API error")
+
               rows = [
                   r for r in result["data"]
                   if r[8] == "1"
               ]
+
               rows.sort(key=lambda r: int(r[0]))
+
               if len(rows) < 200:
                   raise ValueError("Not enough candles")
+
               return [
                   [float(x) for x in r[:6]]
                   for r in rows
@@ -67,10 +88,12 @@ jobs:
           def ema(values, period):
               k = 2 / (period + 1)
               result = [values[0]]
+
               for value in values[1:]:
                   result.append(
                       value*k + result[-1]*(1-k)
                   )
+
               return result
 
           def rsi(values, period=14):
@@ -78,15 +101,20 @@ jobs:
                   values[i]-values[i-1]
                   for i in range(1,len(values))
               ]
+
               gains = [max(x,0) for x in changes]
               losses = [max(-x,0) for x in changes]
+
               g = statistics.mean(gains[:period])
               l = statistics.mean(losses[:period])
+
               for i in range(period,len(changes)):
                   g = (g*(period-1)+gains[i])/period
                   l = (l*(period-1)+losses[i])/period
+
               if l == 0:
                   return 100 if g > 0 else 50
+
               return 100-100/(1+g/l)
 
           def analyze(rows):
@@ -101,6 +129,7 @@ jobs:
               e200 = ema(c,200)[-1]
 
               trend = "Боковой"
+
               if c[-1] > e20 > e50 > e200:
                   trend = "Бычий"
               elif c[-1] < e20 < e50 < e200:
@@ -110,14 +139,18 @@ jobs:
                   a-b for a,b in
                   zip(ema(c,12),ema(c,26))
               ]
+
               histogram = macd[-1]-ema(macd,9)[-1]
 
               tr = [
-                  max(h[i]-l[i],
-                  abs(h[i]-c[i-1]),
-                  abs(l[i]-c[i-1]))
+                  max(
+                      h[i]-l[i],
+                      abs(h[i]-c[i-1]),
+                      abs(l[i]-c[i-1])
+                  )
                   for i in range(1,len(c))
               ]
+
               atr = statistics.mean(tr[-14:])
 
               highs = []
@@ -126,6 +159,7 @@ jobs:
               for i in range(len(c)-80,len(c)-3):
                   if h[i] == max(h[i-3:i+4]):
                       highs.append(h[i])
+
                   if l[i] == min(l[i-3:i+4]):
                       lows.append(l[i])
 
@@ -134,18 +168,22 @@ jobs:
               choch = "Нет"
 
               if len(highs)>=2 and len(lows)>=2:
+
                   if highs[-1]>highs[-2] and lows[-1]>lows[-2]:
                       structure = "HH + HL"
+
                   elif highs[-1]<highs[-2] and lows[-1]<lows[-2]:
                       structure = "LH + LL"
 
                   if c[-2]<=highs[-1]<c[-1]:
                       bos = "Вверх"
+
                       if structure == "LH + LL":
                           choch = "Вверх"
 
                   if c[-2]>=lows[-1]>c[-1]:
                       bos = "Вниз"
+
                       if structure == "HH + HL":
                           choch = "Вниз"
 
@@ -153,29 +191,32 @@ jobs:
               resistance = max(h[-21:-1])
 
               sweep = "Нет"
+
               if l[-1]<support and c[-1]>support:
                   sweep = "Нижняя ликвидность"
+
               elif h[-1]>resistance and c[-1]<resistance:
                   sweep = "Верхняя ликвидность"
 
               fvg = "Нет"
+
               if l[-1]>h[-3]:
                   fvg = "Бычий"
+
               elif h[-1]<l[-3]:
                   fvg = "Медвежий"
 
               candle = "Обычная"
+
               body = abs(c[-1]-o[-1])
-              candle_range = h[-1]-l[-1]
+              lower = min(o[-1],c[-1])-l[-1]
+              upper = h[-1]-max(o[-1],c[-1])
 
-              if candle_range>0:
-                  lower = min(o[-1],c[-1])-l[-1]
-                  upper = h[-1]-max(o[-1],c[-1])
+              if lower>2*body and upper<body:
+                  candle = "Бычий пин-бар"
 
-                  if lower>2*body and upper<body:
-                      candle = "Бычий пин-бар"
-                  elif upper>2*body and lower<body:
-                      candle = "Медвежий пин-бар"
+              elif upper>2*body and lower<body:
+                  candle = "Медвежий пин-бар"
 
               if (
                   c[-2]<o[-2]
@@ -208,6 +249,9 @@ jobs:
                   "rsi": rsi(c),
                   "macd": histogram,
                   "atr": atr,
+                  "ema20": e20,
+                  "ema50": e50,
+                  "ema200": e200,
                   "support": support,
                   "resistance": resistance,
                   "volume": v[-1]/avg_vol if avg_vol else 0,
@@ -216,16 +260,109 @@ jobs:
                   "choch": choch,
                   "sweep": sweep,
                   "fvg": fvg,
-                  "ob": ob,
+                  "order_block": ob,
                   "candle": candle,
-                  "time": rows[-1][0]
+                  "time": rows[-1][0],
+                  "recent_ohlcv": rows[-20:]
               }
 
+          def ai_analysis(coin, data, score, valid):
+
+              prompt = f"""
+              Ты аналитик финансовых рынков.
+
+              Анализируй только предоставленные
+              рыночные данные OKX.
+
+              Актив: {coin}/USDT
+              Рынок: SPOT
+              Режим: учебная демоторговля
+              Оценка алгоритма: {score}/100
+              Разрешение алгоритма на вход: {valid}
+
+              Данные:
+              {json.dumps(data, ensure_ascii=False)}
+
+              Проанализируй:
+
+              1. Глобальный и локальный тренд.
+              2. Рыночную структуру.
+              3. Price Action.
+              4. RSI, MACD, EMA и объёмы.
+              5. Поддержку и сопротивление.
+              6. Потенциальные сценарии движения.
+              7. Главные риски.
+              8. Что должно подтвердить вход.
+
+              Не выдумывай новости, статистику,
+              вероятности или отсутствующие данные.
+
+              Не обещай прибыль.
+              Не отменяй ограничения алгоритма.
+              Если вход не разрешён, решение NO TRADE.
+
+              Ответь на русском языке.
+              Максимум 110 слов.
+              """
+
+              payload = {
+                  "contents": [{
+                      "parts": [{"text": prompt}]
+                  }],
+                  "generationConfig": {
+                      "temperature": 0.2,
+                      "maxOutputTokens": 700
+                  }
+              }
+
+              for model in MODELS:
+
+                  url = (
+                      "https://generativelanguage.googleapis.com"
+                      "/v1beta/models/"+model+":generateContent"
+                  )
+
+                  req = urllib.request.Request(
+                      url,
+                      data=json.dumps(payload).encode(),
+                      headers={
+                          "Content-Type":"application/json",
+                          "x-goog-api-key":GEMINI_KEY
+                      }
+                  )
+
+                  try:
+                      result = json.load(
+                          urllib.request.urlopen(req,timeout=35)
+                      )
+
+                      parts = result["candidates"][0]["content"]["parts"]
+
+                      answer = " ".join(
+                          p["text"] for p in parts
+                          if "text" in p and not p.get("thought")
+                      ).strip()
+
+                      if answer:
+                          return model, answer
+
+                  except urllib.error.HTTPError as e:
+                      print(f"Gemini {model}: HTTP {e.code}")
+
+                      if e.code in [401,403,429]:
+                          break
+
+                  except Exception as e:
+                      print(f"AI: {type(e).__name__}")
+
+              return None, "ИИ временно недоступен."
+
           def send(message):
+
               payload = json.dumps({
-                  "username": "TradeAI Analyst V2",
-                  "content": message,
-                  "allowed_mentions": {"parse":[]}
+                  "username":"TradeAI V3 Analyst",
+                  "content":message,
+                  "allowed_mentions":{"parse":[]}
               }).encode("utf-8")
 
               req = urllib.request.Request(
@@ -233,19 +370,15 @@ jobs:
                   data=payload,
                   headers={
                       "Content-Type":"application/json",
-                      "User-Agent":"TradeAI/2.0"
+                      "User-Agent":"TradeAI/3.0"
                   }
               )
 
               try:
                   urllib.request.urlopen(req,timeout=20).close()
+
               except Exception:
                   raise SystemExit("Discord delivery failed")
-
-          now = datetime.now(timezone.utc)
-          local = now.astimezone(
-              ZoneInfo("Europe/Paris")
-          )
 
           manual = (
               os.environ.get("GITHUB_EVENT_NAME")
@@ -253,8 +386,10 @@ jobs:
           )
 
           errors = 0
+          ai_used = False
 
           for coin in COINS:
+
               try:
                   d = {
                       frame:analyze(fetch(coin,frame))
@@ -264,7 +399,6 @@ jobs:
                   m = d["5m"]
                   price = m["price"]
                   score = 0
-                  reasons = []
 
                   weights = {
                       "1Dutc":10,
@@ -280,26 +414,21 @@ jobs:
 
                   if m["structure"]=="HH + HL":
                       score += 5
-                      reasons.append("Восходящая структура")
 
                   if 45<=m["rsi"]<=65:
                       score += 5
 
                   if m["macd"]>0:
                       score += 5
-                      reasons.append("Положительный MACD")
 
                   if m["volume"]>=1.2:
                       score += 5
-                      reasons.append("Повышенный объём")
 
                   if m["bos"]=="Вверх":
                       score += 5
-                      reasons.append("Пробой структуры вверх")
 
                   if m["sweep"]=="Нижняя ликвидность":
                       score += 5
-                      reasons.append("Снятие нижней ликвидности")
 
                   stop = min(
                       m["support"],
@@ -321,8 +450,11 @@ jobs:
                       BALANCE/(price*(1+FEE))
                   ) if loss>0 else 0
 
+                  now = datetime.now(timezone.utc)
+
                   age = now.timestamp()-m["time"]/1000-300
-                  fresh = 0<=age<=600
+
+                  fresh = 0<=age<=300
 
                   valid = (
                       score>=80
@@ -335,17 +467,20 @@ jobs:
                   )
 
                   status = "🔴 NO TRADE"
+
                   if valid:
-                      status = "🟢 LONG — ДЕМО"
+                      status = "🟢 LONG — DEMO"
+
                   elif score>=60:
                       status = "🟡 WATCH"
 
-                  msg = f"**TRADEAI V2 | {coin}/USDT**\n"
+                  msg = f"**TRADEAI V3 | {coin}/USDT**\n"
                   msg += f"**{status}**\n"
-                  msg += f"Цена M5: {price:.4f} USDT\n"
+                  msg += f"Цена закрытия: {price:.4f}\n"
                   msg += f"Оценка: {score}/100\n\n"
 
                   msg += "**ТРЕНД**\n"
+
                   for frame in FRAMES:
                       msg += f"{frame}: {d[frame]['trend']}\n"
 
@@ -353,14 +488,14 @@ jobs:
                   msg += f"Структура: {m['structure']}\n"
                   msg += f"BOS: {m['bos']}\n"
                   msg += f"CHoCH: {m['choch']}\n"
-                  msg += f"Liquidity Sweep: {m['sweep']}\n"
+                  msg += f"Liquidity: {m['sweep']}\n"
                   msg += f"FVG: {m['fvg']}\n"
-                  msg += f"Order Block: {m['ob']}\n"
-                  msg += f"Price Action: {m['candle']}\n"
+                  msg += f"Order Block: {m['order_block']}\n"
+                  msg += f"Свеча: {m['candle']}\n"
 
                   msg += "\n**ИНДИКАТОРЫ**\n"
                   msg += f"RSI: {m['rsi']:.1f}\n"
-                  msg += f"MACD histogram: {m['macd']:.4f}\n"
+                  msg += f"MACD: {m['macd']:.4f}\n"
                   msg += f"ATR: {m['atr']:.4f}\n"
                   msg += f"Объём: {m['volume']:.2f}x\n"
 
@@ -368,38 +503,61 @@ jobs:
                   msg += f"Поддержка: {m['support']:.4f}\n"
                   msg += f"Сопротивление: {m['resistance']:.4f}\n"
 
-                  msg += "\n**СЦЕНАРИИ**\n"
-                  msg += f"Рост: пробой {m['resistance']:.4f}\n"
-                  msg += f"Падение: пробой {m['support']:.4f}\n"
-                  msg += "Боковой: между уровнями.\n"
-
                   if valid:
-                      msg += "\n**УЧЕБНАЯ СДЕЛКА**\n"
+                      msg += "\n**УЧЕБНЫЙ СЕТАП**\n"
                       msg += f"Вход: {price:.4f}\n"
                       msg += f"SL: {stop:.4f}\n"
                       msg += f"TP: {target:.4f}\n"
                       msg += f"R/R: 1:{rr:.2f}\n"
                       msg += f"Позиция: {quantity*price:.2f} USDT\n"
-                      msg += "Риск: до 25 USDT по модели.\n"
-                      msg += "Перепроверить цену перед входом.\n"
-                      msg += "Актуальность: до 5 минут после отчёта.\n"
+                      msg += "Риск по модели: до 25 USDT\n"
+
                   else:
-                      msg += "\n**Вход не подтверждён.**\n"
+                      msg += "\nВход не подтверждён.\n"
 
-                  msg += "\n**Положительные факторы:**\n"
-                  msg += ", ".join(reasons) if reasons else "Недостаточно подтверждений"
+                  local = now.astimezone(
+                      ZoneInfo("Europe/Paris")
+                  )
 
-                  msg += f"\n\n{local:%d.%m.%Y %H:%M} Paris"
-                  msg += "\nЭкспериментальная стратегия. Демо."
+                  msg += f"\n{local:%d.%m.%Y %H:%M} Paris"
+                  msg += "\nТолько демо."
 
                   print(f"{coin}: {status}, {score}/100")
 
                   if manual or valid:
                       send(msg[:1950])
 
+                  ai_allowed = manual or (
+                      valid
+                      and not ai_used
+                      and local.minute < 15
+                  )
+
+                  if ai_allowed:
+
+                      ai_used = True
+
+                      model, answer = ai_analysis(
+                          coin,d,score,valid
+                      )
+
+                      if model:
+                          ai_msg = f"🤖 **GEMINI AI | {coin}/USDT**\n\n"
+                          ai_msg += f"Модель: {model}\n\n"
+                          ai_msg += answer[:1500]
+                          ai_msg += "\n\nКомментарий ИИ. Только демо."
+
+                          send(ai_msg)
+
+                      elif manual:
+                          send(f"🤖 {coin}: {answer}")
+
+                      time.sleep(2)
+
               except Exception as e:
                   errors += 1
                   print(f"{coin}: {type(e).__name__}")
+
                   if manual:
                       send(f"{coin}: данные недоступны")
 
