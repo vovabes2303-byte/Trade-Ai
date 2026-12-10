@@ -1,0 +1,50 @@
+name: TradeAI Analyst
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analysis:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test TradeAI
+        env:
+          BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          import urllib.parse
+          import json
+          import os
+
+          message = "TradeAI — тест подключения\n\n"
+
+          for coin in ["BTC", "ETH", "SOL"]:
+              url = "https://www.okx.com/api/v5/market/ticker?instId=" + coin + "-USDT"
+              response = json.load(urllib.request.urlopen(url, timeout=20))
+              price = response["data"][0]["last"]
+              message += f"{coin}/USDT: {price}\n"
+
+          message += "\nПодключение OKX успешно!"
+
+          url = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/sendMessage"
+
+          data = urllib.parse.urlencode({
+              "chat_id": os.environ["CHAT_ID"],
+              "text": message
+          }).encode()
+
+          try:
+              result = json.load(urllib.request.urlopen(url, data=data, timeout=20))
+          except Exception:
+              raise SystemExit("Telegram connection failed")
+
+          if not result.get("ok"):
+              raise SystemExit("Telegram delivery failed")
+
+          print("TradeAI test successful")
+          PY
