@@ -25,7 +25,7 @@ jobs:
 
           for coin in ["BTC", "ETH", "SOL"]:
               url = "https://www.okx.com/api/v5/market/ticker?instId=" + coin + "-USDT"
-              response = json.load(urllib.request.urlopen(url, timeout=20))
+              response = json.load(urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}), timeout=20))
               price = response["data"][0]["last"]
               message += f"{coin}/USDT: {price}\n"
 
