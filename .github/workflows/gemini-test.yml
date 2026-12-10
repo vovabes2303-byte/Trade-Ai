@@ -1,0 +1,85 @@
+name: Gemini AI Test
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Test Gemini AI
+        env:
+          GEMINI_KEY: ${{ secrets.GEMINI_API_KEY }}
+          WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: |
+          python3 - <<'PY'
+          import urllib.request
+          import urllib.error
+          import json
+          import os
+
+          key = os.environ["GEMINI_KEY"].strip()
+          webhook = os.environ["WEBHOOK"].strip()
+
+          if not key:
+              raise SystemExit("Gemini API key missing")
+
+          url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite:generateContent"
+
+          payload = {
+              "contents": [{
+                  "parts": [{
+                      "text": "Ответь на русском: Gemini AI успешно подключён к TradeAI."
+                  }]
+              }]
+          }
+
+          req = urllib.request.Request(
+              url,
+              data=json.dumps(payload).encode(),
+              headers={
+                  "Content-Type": "application/json",
+                  "x-goog-api-key": key
+              }
+          )
+
+          try:
+              result = json.load(
+                  urllib.request.urlopen(req, timeout=60)
+              )
+          except urllib.error.HTTPError as e:
+              raise SystemExit(f"Gemini HTTP error: {e.code}")
+          except Exception as e:
+              raise SystemExit(type(e).__name__)
+
+          text = " ".join(
+              p["text"]
+              for p in result["candidates"][0]["content"]["parts"]
+              if "text" in p and not p.get("thought")
+          )
+
+          data = json.dumps({
+              "username": "TradeAI V3 AI",
+              "content": "🤖 **GEMINI AI TEST**\n\n" + text[:1700],
+              "allowed_mentions": {"parse": []}
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              webhook,
+              data=data,
+              headers={
+                  "Content-Type": "application/json",
+                  "User-Agent": "TradeAI/3.0"
+              }
+          )
+
+          try:
+              urllib.request.urlopen(req, timeout=20).close()
+          except Exception:
+              raise SystemExit("Discord delivery failed")
+
+          print("Gemini AI connected successfully")
+          PY
