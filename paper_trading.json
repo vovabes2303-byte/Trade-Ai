@@ -1,0 +1,12 @@
+{
+  "cash": 5000,
+  "positions": {},
+  "trades": [],
+  "day": "2026-12-10",
+  "day_start": 5000,
+  "day_losses": 0,
+  "peak": 5000,
+  "max_drawdown": 0,
+  "last_signal": {},
+  "last_report": "2026-12-10"
+}
