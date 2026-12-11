@@ -1,4 +1,4 @@
-name: TradeAI V5 Backtesting
+name: TradeAI V6 Lite
 
 on:
   workflow_dispatch:
@@ -7,29 +7,30 @@ permissions:
   contents: read
 
 jobs:
-  backtest:
+  optimizer:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
 
     steps:
-      - name: Historical Backtesting
+      - name: Fast Strategy Optimization
         env:
           WEBHOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
         run: |
-          python3 - <<'PY'
+          python3 -u - <<'PY'
           import urllib.request
           import urllib.parse
           import json
           import os
           import time
-          import statistics
           import bisect
-          from datetime import datetime, timezone
+          import statistics
+          from collections import Counter
+          from datetime import datetime
           from zoneinfo import ZoneInfo
 
           WEBHOOK = os.environ["WEBHOOK"]
-          COINS = ["BTC", "ETH", "SOL"]
-          PERIODS = [30, 90, 180]
+
+          COINS = ["BTC", "ETH"]
 
           FRAMES = {
               "5m": 300,
@@ -39,18 +40,28 @@ jobs:
               "1Dutc": 86400
           }
 
+          STRATEGIES = {
+              "Conservative": 80,
+              "Balanced": 65,
+              "Active": 55,
+              "Experimental": 45
+          }
+
           INITIAL = 5000
           RISK = 0.005
           DAILY_LIMIT = 0.03
           FEE = 0.001
           SLIPPAGE = 0.0005
 
-          END = int(time.time()) * 1000
+          DAY = 86400000
+          END = int(time.time() // 300) * 300000
+          START = END - 60 * DAY
+          SPLIT = END - 20 * DAY
 
-          def send(text):
+          def send(message):
               payload = json.dumps({
-                  "username": "TradeAI V5 Backtest",
-                  "content": text[:1950],
+                  "username": "TradeAI V6 Lite",
+                  "content": message[:1950],
                   "allowed_mentions": {"parse": []}
               }).encode()
 
@@ -59,24 +70,25 @@ jobs:
                   data=payload,
                   headers={
                       "Content-Type": "application/json",
-                      "User-Agent": "TradeAI/5.0"
+                      "User-Agent": "TradeAI/6.1"
                   }
               )
 
-              try:
-                  urllib.request.urlopen(
-                      req, timeout=20
-                  ).close()
-              except Exception:
-                  raise SystemExit("Discord delivery failed")
+              for attempt in range(4):
+                  try:
+                      urllib.request.urlopen(
+                          req, timeout=20
+                      ).close()
+                      time.sleep(1)
+                      return
+                  except Exception:
+                      time.sleep(2**attempt)
 
-          def fetch_history(coin, frame):
-              seconds = FRAMES[frame]
+              raise RuntimeError("Discord delivery failed")
 
-              start = END - (
-                  180*86400 + 300*seconds
-              )*1000
-
+          def fetch(coin, frame):
+              interval = FRAMES[frame]*1000
+              start = START-300*interval
               cursor = END
               records = {}
 
@@ -94,20 +106,21 @@ jobs:
                       + params
                   )
 
-                  req = urllib.request.Request(
-                      url,
-                      headers={"User-Agent":"Mozilla/5.0"}
-                  )
-
                   result = None
 
-                  for attempt in range(3):
+                  for attempt in range(4):
                       try:
-                          result = json.load(
-                              urllib.request.urlopen(
-                                  req, timeout=20
-                              )
+                          req = urllib.request.Request(
+                              url,
+                              headers={
+                                  "User-Agent": "Mozilla/5.0"
+                              }
                           )
+
+                          with urllib.request.urlopen(
+                              req, timeout=20
+                          ) as response:
+                              result = json.load(response)
 
                           if result.get("code") == "0":
                               break
@@ -118,7 +131,9 @@ jobs:
                       time.sleep(2**attempt)
 
                   if not result or result.get("code") != "0":
-                      raise ValueError("Historical API error")
+                      raise ValueError(
+                          f"API error: {coin} {frame}"
+                      )
 
                   page = result.get("data", [])
 
@@ -146,373 +161,272 @@ jobs:
               if len(rows) < 300:
                   raise ValueError("Insufficient history")
 
-              print(f"{coin} {frame}: {len(rows)} candles")
+              if rows[0][0] > start+interval:
+                  raise ValueError(
+                      f"Missing history: {coin} {frame}"
+                  )
+
+              gaps = sum(
+                  rows[i][0]-rows[i-1][0] != interval
+                  for i in range(1,len(rows))
+              )
+
+              if gaps:
+                  raise ValueError(
+                      f"History gaps: {coin} {frame}: {gaps}"
+                  )
+
+              if rows[-1][0]+interval < END-interval:
+                  raise ValueError(
+                      f"Stale history: {coin} {frame}"
+                  )
+
+              print(
+                  coin, frame, len(rows), "candles",
+                  flush=True
+              )
 
               return rows
 
-          def ema(values, n):
+          def ema(values,n):
               k = 2/(n+1)
               out = [values[0]]
 
               for x in values[1:]:
-                  out.append(x*k+out[-1]*(1-k))
+                  out.append(
+                      x*k+out[-1]*(1-k)
+                  )
 
               return out
 
-          def rsi(c,n=14):
-              delta = [
-                  c[i]-c[i-1]
-                  for i in range(1,len(c))
-              ]
+          def indicators(rows,full=False):
+              c = [r[4] for r in rows]
 
-              gains = [max(x,0) for x in delta]
-              losses = [max(-x,0) for x in delta]
+              e20 = ema(c,20)
+              e50 = ema(c,50)
+              e200 = ema(c,200)
 
-              g = statistics.mean(gains[:n])
-              l = statistics.mean(losses[:n])
+              trends = []
 
-              for i in range(n,len(delta)):
-                  g = (g*(n-1)+gains[i])/n
-                  l = (l*(n-1)+losses[i])/n
+              for i in range(len(c)):
+                  if c[i]>e20[i]>e50[i]>e200[i]:
+                      trends.append(1)
+                  elif c[i]<e20[i]<e50[i]<e200[i]:
+                      trends.append(-1)
+                  else:
+                      trends.append(0)
 
-              if l == 0:
-                  return 100 if g else 50
+              if not full:
+                  return trends
 
-              return 100-100/(1+g/l)
-
-          def analyze(rows):
               h = [r[2] for r in rows]
               l = [r[3] for r in rows]
-              c = [r[4] for r in rows]
               v = [r[5] for r in rows]
-
-              e20 = ema(c,20)[-1]
-              e50 = ema(c,50)[-1]
-              e200 = ema(c,200)[-1]
-
-              trend = 0
-
-              if c[-1]>e20>e50>e200:
-                  trend = 1
-              elif c[-1]<e20<e50<e200:
-                  trend = -1
 
               macd = [
                   a-b for a,b in
                   zip(ema(c,12),ema(c,26))
               ]
 
-              hist = macd[-1]-ema(macd,9)[-1]
+              macd_signal = ema(macd,9)
 
-              tr = [
-                  max(
-                      h[i]-l[i],
-                      abs(h[i]-c[i-1]),
-                      abs(l[i]-c[i-1])
-                  )
+              gains = [
+                  max(c[i]-c[i-1],0)
                   for i in range(1,len(c))
               ]
 
-              atr = statistics.mean(tr[-14:])
+              losses = [
+                  max(c[i-1]-c[i],0)
+                  for i in range(1,len(c))
+              ]
 
-              highs = []
-              lows = []
+              g = statistics.mean(gains[:14])
+              loss = statistics.mean(losses[:14])
 
-              for i in range(len(c)-80,len(c)-3):
-                  if h[i] == max(h[i-3:i+4]):
-                      highs.append(h[i])
-                  if l[i] == min(l[i-3:i+4]):
-                      lows.append(l[i])
+              rsi = [50]*len(c)
 
-              structure = False
-              bos = False
+              for i in range(14,len(c)):
 
-              if len(highs)>=2 and len(lows)>=2:
-                  structure = (
-                      highs[-1]>highs[-2]
-                      and lows[-1]>lows[-2]
+                  if i>14:
+                      g = (g*13+gains[i-1])/14
+                      loss = (loss*13+losses[i-1])/14
+
+                  rsi[i] = (
+                      100-100/(1+g/loss)
+                      if loss else (100 if g else 50)
                   )
 
-                  bos = c[-2]<=highs[-1]<c[-1]
+              tr = [h[0]-l[0]]
 
-              support = min(l[-21:-1])
-              resistance = max(h[-21:-1])
+              for i in range(1,len(c)):
+                  tr.append(max(
+                      h[i]-l[i],
+                      abs(h[i]-c[i-1]),
+                      abs(l[i]-c[i-1])
+                  ))
 
-              sweep = (
-                  l[-1]<support
-                  and c[-1]>support
+              out = [None]*len(c)
+
+              for i in range(299,len(c)):
+
+                  highs = []
+                  lows = []
+
+                  for j in range(i-79,i-2):
+
+                      if h[j] == max(h[j-3:j+4]):
+                          highs.append(h[j])
+
+                      if l[j] == min(l[j-3:j+4]):
+                          lows.append(l[j])
+
+                  structure = False
+                  bos = False
+
+                  if len(highs)>=2 and len(lows)>=2:
+
+                      structure = (
+                          highs[-1]>highs[-2]
+                          and lows[-1]>lows[-2]
+                      )
+
+                      bos = c[i-1]<=highs[-1]<c[i]
+
+                  support = min(l[i-20:i])
+                  resistance = max(h[i-20:i])
+
+                  avg_volume = statistics.mean(
+                      v[i-20:i]
+                  )
+
+                  atr = statistics.mean(tr[i-13:i+1])
+
+                  out[i] = {
+                      "trend": trends[i],
+                      "price": c[i],
+                      "rsi": rsi[i],
+                      "macd": macd[i]-macd_signal[i],
+                      "structure": structure,
+                      "bos": bos,
+                      "sweep": (
+                          l[i]<support
+                          and c[i]>support
+                      ),
+                      "volume": (
+                          v[i]/avg_volume
+                          if avg_volume else 0
+                      ),
+                      "support": support,
+                      "resistance": resistance,
+                      "atr": atr
+                  }
+
+              return out
+
+          def run():
+
+              send(
+                  "⚡ **TRADEAI V6 LITE STARTED**\n"
+                  "BTC + ETH\n"
+                  "История: 60 дней\n"
+                  "Оптимизация: 40 дней\n"
+                  "Контроль: 20 дней\n"
+                  "8 торговых конфигураций."
               )
 
-              avg = statistics.mean(v[-21:-1])
+              history = {}
+              times = {}
+              data = {}
 
-              return {
-                  "trend":trend,
-                  "price":c[-1],
-                  "rsi":rsi(c),
-                  "atr":atr,
-                  "macd":hist,
-                  "structure":structure,
-                  "bos":bos,
-                  "sweep":sweep,
-                  "support":support,
-                  "resistance":resistance,
-                  "volume":v[-1]/avg if avg else 0
-              }
+              for coin in COINS:
 
-          send(
-              "🔬 **TRADEAI V5 — BACKTEST STARTED**\n"
-              "BTC, ETH, SOL\n"
-              "Периоды: 30, 90 и 180 дней.\n"
-              "Загрузка исторических данных OKX."
-          )
+                  history[coin] = {}
+                  times[coin] = {}
+                  data[coin] = {}
 
-          history = {}
-          timestamps = {}
-          cache = {}
+                  for frame in FRAMES:
 
-          for coin in COINS:
-              history[coin] = {}
-              timestamps[coin] = {}
+                      rows = fetch(coin,frame)
 
-              for frame in FRAMES:
-                  rows = fetch_history(coin,frame)
-                  history[coin][frame] = rows
+                      history[coin][frame] = rows
 
-                  timestamps[coin][frame] = [
-                      int(r[0])+FRAMES[frame]*1000
-                      for r in rows
-                  ]
+                      times[coin][frame] = [
+                          int(r[0])+FRAMES[frame]*1000
+                          for r in rows
+                      ]
 
-          def snapshot(coin,frame,t):
-              times = timestamps[coin][frame]
-              end = bisect.bisect_right(times,t)
+                      data[coin][frame] = indicators(
+                          rows,frame=="5m"
+                      )
 
-              if end<299:
-                  return None
-
-              key = (coin,frame,end)
-
-              if key not in cache:
-                  rows = history[coin][frame]
-                  cache[key] = analyze(
-                      rows[max(0,end-299):end]
+                  send(
+                      f"✅ {coin}: история загружена, "
+                      "индикаторы рассчитаны."
                   )
-
-              return cache[key]
-
-          def backtest(days):
-
-              start = END-days*86400000
-
-              cash = INITIAL
-              positions = {}
-              pending = {}
-              trades = []
-
-              peak = INITIAL
-              max_dd = 0
-              day = None
-              day_start = INITIAL
-              day_losses = 0
-              prices = {}
 
               timeline = {}
 
               for coin in COINS:
-                  for r in history[coin]["5m"]:
-                      ts = int(r[0])
 
-                      if start<=ts and ts+300000<=END:
-                          timeline.setdefault(ts,{})[coin] = r
+                  for row in history[coin]["5m"]:
 
-              if not timeline:
-                  raise ValueError("No test data")
+                      ts = int(row[0])
 
-              expected = days*288
-              coverage = {
-                  coin:sum(
-                      coin in batch
-                      for batch in timeline.values()
-                  )/expected
-                  for coin in COINS
+                      if START<=ts<END:
+                          timeline.setdefault(
+                              ts,{}
+                          )[coin] = row
+
+              timeline = sorted(timeline.items())
+
+              if len(timeline) != 60*288:
+                  raise ValueError("Incomplete timeline")
+
+              signals = {}
+
+              weights = {
+                  "1Dutc":10,
+                  "4H":15,
+                  "1H":20,
+                  "15m":15,
+                  "5m":10
               }
 
-              if min(coverage.values())<0.98:
-                  raise ValueError("Incomplete history")
+              for ts,batch in timeline:
 
-              def equity():
-                  return cash+sum(
-                      p["qty"]*prices.get(coin,p["entry"])
-                      *(1-SLIPPAGE)*(1-FEE)
-                      for coin,p in positions.items()
-                  )
-
-              for ts,batch in sorted(timeline.items()):
-
-                  date = datetime.fromtimestamp(
-                      ts/1000,timezone.utc
-                  ).astimezone(
-                      ZoneInfo("Europe/Paris")
-                  ).date()
-
-                  if date != day:
-                      day = date
-                      day_start = equity()
-                      day_losses = 0
-
-                  for coin,row in batch.items():
-                      prices[coin] = row[1]
-
-                  for coin,row in batch.items():
-
-                      signal = pending.pop(coin,None)
-
-                      if not signal:
-                          continue
-
-                      if ts != signal["time"]:
-                          continue
-
-                      if coin in positions:
-                          continue
-
-                      if len(positions)>=3:
-                          continue
-
-                      entry = row[1]*(1+SLIPPAGE)
-                      stop = signal["stop"]
-                      buy = entry*(1+FEE)
-
-                      loss = buy-stop*(1-SLIPPAGE)*(1-FEE)
-
-                      if loss<=0 or stop>=entry:
-                          continue
-
-                      target = (
-                          buy+2*loss
-                      )/((1-SLIPPAGE)*(1-FEE))
-
-                      if target>signal["resistance"]:
-                          continue
-
-                      capital = equity()
-
-                      open_risk = sum(
-                          p["risk"]
-                          for p in positions.values()
-                      )
-
-                      budget = min(
-                          capital*RISK,
-                          day_start*DAILY_LIMIT
-                          -day_losses-open_risk,
-                          capital*0.015-open_risk
-                      )
-
-                      if budget<=0:
-                          continue
-
-                      qty = min(
-                          budget/loss,
-                          cash/buy
-                      )
-
-                      if qty*entry<10:
-                          continue
-
-                      cost = qty*buy
-                      cash -= cost
-
-                      positions[coin] = {
-                          "entry":entry,
-                          "stop":stop,
-                          "target":target,
-                          "qty":qty,
-                          "cost":cost,
-                          "risk":qty*loss
-                      }
-
-                  for coin,row in batch.items():
-
-                      prices[coin] = row[4]
-
-                      if coin not in positions:
-                          continue
-
-                      p = positions[coin]
-                      _,o,h,l,c,v = row
-
-                      exit_price = None
-
-                      if l<=p["stop"]:
-                          exit_price = (
-                              min(o,p["stop"])
-                              *(1-SLIPPAGE)
-                          )
-
-                      elif h>=p["target"]:
-                          exit_price = (
-                              p["target"]
-                              *(1-SLIPPAGE)
-                          )
-
-                      if exit_price is not None:
-
-                          proceeds = (
-                              p["qty"]*exit_price
-                              *(1-FEE)
-                          )
-
-                          pnl = proceeds-p["cost"]
-                          cash += proceeds
-
-                          if pnl<0:
-                              day_losses += abs(pnl)
-
-                          trades.append({
-                              "coin":coin,
-                              "pnl":pnl
-                          })
-
-                          del positions[coin]
-
-                  capital = equity()
-                  peak = max(peak,capital)
-
-                  max_dd = max(
-                      max_dd,
-                      (peak-capital)/peak*100
-                  )
+                  if len(batch)!=len(COINS):
+                      raise ValueError("Missing candles")
 
                   t = ts+300000
 
-                  for coin in batch:
+                  for coin in COINS:
 
-                      if coin in positions:
-                          continue
+                      score = 0
+                      trends = {}
 
-                      d = {
-                          frame:snapshot(coin,frame,t)
-                          for frame in FRAMES
-                      }
+                      for frame in FRAMES:
 
-                      if any(x is None for x in d.values()):
-                          continue
+                          i = bisect.bisect_right(
+                              times[coin][frame],t
+                          )-1
 
-                      m = d["5m"]
+                          if i<298:
+                              raise ValueError(
+                                  "Missing indicators"
+                              )
 
-                      weights = {
-                          "1Dutc":10,
-                          "4H":15,
-                          "1H":20,
-                          "15m":15,
-                          "5m":10
-                      }
+                          value = data[coin][frame][i]
 
-                      score = sum(
-                          w for f,w in weights.items()
-                          if d[f]["trend"]==1
-                      )
+                          if frame=="5m":
+                              m = value
+                              trend = value["trend"]
+                          else:
+                              trend = value
+
+                          trends[frame] = trend
+
+                          if trend==1:
+                              score += weights[frame]
 
                       score += 5*int(m["structure"])
                       score += 5*int(45<=m["rsi"]<=65)
@@ -521,97 +435,497 @@ jobs:
                       score += 5*int(m["bos"])
                       score += 5*int(m["sweep"])
 
-                      price = m["price"]
-                      stop = min(
-                          m["support"],
-                          price-1.5*m["atr"]
+                      signals[(ts,coin)] = {
+                          "score":score,
+                          "h1":trends["1H"],
+                          "price":m["price"],
+                          "stop":min(
+                              m["support"],
+                              m["price"]-1.5*m["atr"]
+                          ),
+                          "resistance":m["resistance"]
+                      }
+
+              send(
+                  "📊 История проверена.\n"
+                  f"Сетапов: {len(signals)}\n"
+                  "Начинается тестирование."
+              )
+
+              def test(name,threshold,start,end,cap_tp):
+
+                  cash = INITIAL
+                  positions = {}
+                  pending = {}
+                  prices = {}
+                  trades = []
+                  diag = Counter()
+
+                  peak = INITIAL
+                  max_dd = 0
+
+                  day = None
+                  day_start = INITIAL
+                  day_losses = 0
+
+                  def equity():
+                      return cash+sum(
+                          p["qty"]
+                          *prices.get(coin,p["entry"])
+                          *(1-SLIPPAGE)*(1-FEE)
+                          for coin,p in positions.items()
                       )
 
-                      buy = price*(1+SLIPPAGE)*(1+FEE)
+                  def close(coin,price,ts,reason):
 
-                      loss = (
-                          buy-stop*(1-SLIPPAGE)*(1-FEE)
+                      nonlocal cash,day_losses
+
+                      p = positions.pop(coin)
+
+                      proceeds = (
+                          p["qty"]*price*(1-FEE)
                       )
 
-                      target = (
-                          buy+2*loss
-                      )/((1-SLIPPAGE)*(1-FEE))
+                      pnl = proceeds-p["cost"]
+                      cash += proceeds
 
-                      if (
-                          score>=80
-                          and d["1H"]["trend"]==1
-                          and stop>0
-                          and loss>0
-                          and target<=m["resistance"]
-                      ):
-                          pending[coin] = {
-                              "time":t,
+                      if pnl<0:
+                          day_losses += abs(pnl)
+
+                      trades.append({
+                          "coin":coin,
+                          "pnl":pnl,
+                          "minutes":(
+                              ts-p["opened"]
+                          )/60000,
+                          "reason":reason
+                      })
+
+                  for ts,batch in timeline:
+
+                      if not start<=ts<end:
+                          continue
+
+                      for coin,row in batch.items():
+                          prices[coin] = row[1]
+
+                      date = datetime.fromtimestamp(
+                          ts/1000,
+                          ZoneInfo("Europe/Paris")
+                      ).date()
+
+                      if date!=day:
+                          day = date
+                          day_start = equity()
+                          day_losses = 0
+
+                      for coin in COINS:
+
+                          s = pending.pop(coin,None)
+
+                          if not s:
+                              continue
+
+                          if s["time"]!=ts:
+                              continue
+
+                          if coin in positions:
+                              continue
+
+                          entry = (
+                              batch[coin][1]
+                              *(1+SLIPPAGE)
+                          )
+
+                          stop = s["stop"]
+                          buy = entry*(1+FEE)
+
+                          loss = (
+                              buy-stop
+                              *(1-SLIPPAGE)*(1-FEE)
+                          )
+
+                          if stop<=0 or stop>=entry or loss<=0:
+                              diag["Invalid stop"] += 1
+                              continue
+
+                          target = (
+                              buy+2*loss
+                          )/((1-SLIPPAGE)*(1-FEE))
+
+                          if cap_tp and target>s["resistance"]:
+                              diag["Resistance at entry"] += 1
+                              continue
+
+                          capital = equity()
+
+                          open_risk = sum(
+                              p["risk"]
+                              for p in positions.values()
+                          )
+
+                          budget = min(
+                              capital*RISK,
+                              day_start*DAILY_LIMIT
+                              -day_losses-open_risk,
+                              capital*0.015-open_risk
+                          )
+
+                          if budget<=0:
+                              diag["Risk limit"] += 1
+                              continue
+
+                          qty = min(
+                              budget/loss,
+                              cash/buy
+                          )
+
+                          if qty*entry<10:
+                              diag["Cash limit"] += 1
+                              continue
+
+                          cost = qty*buy
+                          cash -= cost
+
+                          positions[coin] = {
+                              "entry":entry,
                               "stop":stop,
-                              "resistance":m["resistance"]
+                              "target":target,
+                              "qty":qty,
+                              "cost":cost,
+                              "risk":qty*loss,
+                              "opened":ts
                           }
 
-              capital = equity()
+                          diag["Opened"] += 1
 
-              wins = [x["pnl"] for x in trades if x["pnl"]>0]
-              losses = [x["pnl"] for x in trades if x["pnl"]<0]
+                      for coin,row in batch.items():
 
-              count = len(trades)
+                          if coin not in positions:
+                              continue
 
-              wr = len(wins)/count*100 if count else 0
+                          p = positions[coin]
+                          _,o,h,l,c,v = row
 
-              pf = (
-                  f"{sum(wins)/abs(sum(losses)):.2f}"
-                  if losses else "N/A"
-              )
+                          if l<=p["stop"]:
 
-              avg = (
-                  sum(x["pnl"] for x in trades)/count
-                  if count else 0
-              )
+                              close(
+                                  coin,
+                                  min(o,p["stop"])
+                                  *(1-SLIPPAGE),
+                                  ts+300000,
+                                  "SL"
+                              )
 
-              msg = (
-                  f"📊 **TRADEAI V5 — {days} ДНЕЙ**\n\n"
-                  f"Старт: {INITIAL:.2f} USDT\n"
-                  f"Капитал: {capital:.2f} USDT\n"
-                  f"Результат: {capital-INITIAL:+.2f} USDT\n"
-                  f"Доходность: {(capital/INITIAL-1)*100:+.2f}%\n\n"
-                  f"Закрыто сделок: {count}\n"
-                  f"Прибыльных: {len(wins)}\n"
-                  f"Убыточных: {len(losses)}\n"
-                  f"Win Rate: {wr:.2f}%\n"
-                  f"Profit Factor: {pf}\n"
-                  f"Средний PnL: {avg:+.2f} USDT\n"
-                  f"Макс. просадка: {max_dd:.2f}%\n"
-                  f"Незакрытые позиции: {len(positions)}\n\n"
-              )
+                          elif h>=p["target"]:
 
-              for coin in COINS:
-                  result = sum(
-                      x["pnl"] for x in trades
-                      if x["coin"]==coin
+                              close(
+                                  coin,
+                                  p["target"]
+                                  *(1-SLIPPAGE),
+                                  ts+300000,
+                                  "TP"
+                              )
+
+                      for coin,row in batch.items():
+                          prices[coin] = row[4]
+
+                      capital = equity()
+                      peak = max(peak,capital)
+
+                      max_dd = max(
+                          max_dd,
+                          (peak-capital)/peak*100
+                      )
+
+                      for coin in COINS:
+
+                          if coin in positions:
+                              continue
+
+                          s = signals[(ts,coin)]
+
+                          diag["Checked"] += 1
+
+                          if s["score"]<threshold:
+                              diag["Low score"] += 1
+                              continue
+
+                          if s["h1"]!=1:
+                              diag["H1 trend"] += 1
+                              continue
+
+                          buy = (
+                              s["price"]
+                              *(1+SLIPPAGE)*(1+FEE)
+                          )
+
+                          loss = (
+                              buy-s["stop"]
+                              *(1-SLIPPAGE)*(1-FEE)
+                          )
+
+                          if s["stop"]<=0 or loss<=0:
+                              diag["Invalid stop"] += 1
+                              continue
+
+                          target = (
+                              buy+2*loss
+                          )/((1-SLIPPAGE)*(1-FEE))
+
+                          if target>s["resistance"]:
+
+                              diag["TP above resistance"] += 1
+
+                              if cap_tp:
+                                  continue
+
+                          diag["Signals"] += 1
+
+                          pending[coin] = {
+                              **s,
+                              "time":ts+300000
+                          }
+
+                  for coin in list(positions):
+
+                      close(
+                          coin,
+                          prices[coin]*(1-SLIPPAGE),
+                          end,
+                          "END"
+                      )
+
+                  wins = [
+                      t["pnl"] for t in trades
+                      if t["pnl"]>0
+                  ]
+
+                  losses = [
+                      t["pnl"] for t in trades
+                      if t["pnl"]<0
+                  ]
+
+                  count = len(trades)
+
+                  pf = (
+                      sum(wins)/abs(sum(losses))
+                      if losses else None
                   )
-                  msg += f"{coin}: {result:+.2f} USDT\n"
 
-              msg += "\nИсторическая симуляция."
-              msg += "\nНе гарантия будущей прибыли."
+                  streak = 0
+                  max_streak = 0
 
-              send(msg)
+                  for trade in trades:
+
+                      if trade["pnl"]<0:
+                          streak += 1
+                          max_streak = max(
+                              max_streak,streak
+                          )
+                      else:
+                          streak = 0
+
+                  return {
+                      "name":name,
+                      "threshold":threshold,
+                      "cap_tp":cap_tp,
+                      "capital":cash,
+                      "pnl":cash-INITIAL,
+                      "return":(
+                          cash/INITIAL-1
+                      )*100,
+                      "count":count,
+                      "wins":len(wins),
+                      "losses":len(losses),
+                      "wr":(
+                          len(wins)/count*100
+                          if count else None
+                      ),
+                      "pf":pf,
+                      "dd":max_dd,
+                      "streak":max_streak,
+                      "avg":(
+                          (cash-INITIAL)/count
+                          if count else 0
+                      ),
+                      "minutes":(
+                          statistics.mean(
+                              t["minutes"]
+                              for t in trades
+                          ) if trades else 0
+                      ),
+                      "diag":diag,
+                      "trades":trades
+                  }
+
+              def report(r,title):
+
+                  pf = (
+                      f"{r['pf']:.2f}"
+                      if r["pf"] is not None
+                      else "N/A"
+                  )
+
+                  wr = (
+                      f"{r['wr']:.1f}%"
+                      if r["wr"] is not None
+                      else "N/A"
+                  )
+
+                  msg = (
+                      f"📊 **{title}**\n"
+                      f"Стратегия: {r['name']}\n"
+                      f"Порог: {r['threshold']}/100\n"
+                      f"Фильтр TP: {r['cap_tp']}\n\n"
+                      f"Капитал: {r['capital']:.2f} USDT\n"
+                      f"PnL: {r['pnl']:+.2f} USDT\n"
+                      f"Доходность: {r['return']:+.2f}%\n"
+                      f"Сделки: {r['count']}\n"
+                      f"Победы: {r['wins']}\n"
+                      f"Убытки: {r['losses']}\n"
+                      f"Win Rate: {wr}\n"
+                      f"Profit Factor: {pf}\n"
+                      f"Просадка: {r['dd']:.2f}%\n"
+                      f"Средний PnL: {r['avg']:+.2f}\n"
+                      f"Средняя сделка: {r['minutes']:.0f} мин\n"
+                      f"Серия убытков: {r['streak']}\n\n"
+                      "**Диагностика:**\n"
+                  )
+
+                  for key,value in r["diag"].items():
+                      msg += f"{key}: {value}\n"
+
+                  for coin in COINS:
+
+                      pnl = sum(
+                          t["pnl"] for t in r["trades"]
+                          if t["coin"]==coin
+                      )
+
+                      msg += f"{coin}: {pnl:+.2f} USDT\n"
+
+                  send(msg)
+
+              results = []
+
+              for name,threshold in STRATEGIES.items():
+
+                  for cap_tp in [True,False]:
+
+                      r = test(
+                          name,
+                          threshold,
+                          START,
+                          SPLIT,
+                          cap_tp
+                      )
+
+                      results.append(r)
+
+                      report(
+                          r,
+                          "V6 LITE — TRAINING 40 DAYS"
+                      )
+
+              summary = (
+                  "📋 **СРАВНЕНИЕ КОНФИГУРАЦИЙ**\n\n"
+              )
+
+              for r in sorted(
+                  results,
+                  key=lambda x:x["return"],
+                  reverse=True
+              ):
+
+                  summary += (
+                      f"{r['name']} | TP:{r['cap_tp']}\n"
+                      f"{r['return']:+.2f}% | "
+                      f"{r['count']} сделок | "
+                      f"DD {r['dd']:.2f}%\n\n"
+                  )
+
+              send(summary)
+
+              eligible = [
+                  r for r in results
+                  if r["count"]>=20
+                  and r["pnl"]>0
+                  and r["pf"] is not None
+                  and r["pf"]>=1.2
+                  and r["dd"]<10
+              ]
+
+              if not eligible:
+
+                  send(
+                      "⚠️ **V6 LITE COMPLETE**\n"
+                      "Ни одна конфигурация не прошла "
+                      "предварительный отбор.\n"
+                      "Требуется доработка стратегии."
+                  )
+
+                  return
+
+              best = max(
+                  eligible,
+                  key=lambda r:r["return"]
+              )
+
+              validation = test(
+                  best["name"],
+                  best["threshold"],
+                  SPLIT,
+                  END,
+                  best["cap_tp"]
+              )
+
+              report(
+                  validation,
+                  "V6 LITE — CONTROL 20 DAYS"
+              )
+
+              passed = (
+                  validation["count"]>=10
+                  and validation["pnl"]>0
+                  and validation["pf"] is not None
+                  and validation["pf"]>=1.2
+                  and validation["dd"]<10
+              )
+
+              send(
+                  "🏁 **TRADEAI V6 LITE COMPLETE**\n\n"
+                  f"Стратегия: {best['name']}\n"
+                  f"Порог: {best['threshold']}/100\n"
+                  f"Фильтр TP: {best['cap_tp']}\n"
+                  f"Оптимизация: {best['return']:+.2f}%\n"
+                  f"Контроль: {validation['return']:+.2f}%\n"
+                  f"Контрольных сделок: {validation['count']}\n"
+                  f"Предварительный тест: {passed}\n\n"
+                  "Только историческая симуляция.\n"
+                  "Не гарантия будущей прибыли."
+              )
 
           try:
-              for days in PERIODS:
-                  backtest(days)
-
-              send(
-                  "✅ **TRADEAI V5 — BACKTEST COMPLETE**\n"
-                  "Историческое тестирование завершено."
-              )
+              run()
 
           except Exception as e:
-              print(type(e).__name__)
-              send(
-                  "❌ Backtest не завершён: "
-                  +str(e)[:200]
+
+              print(
+                  type(e).__name__,
+                  str(e)[:200],
+                  flush=True
               )
-              raise SystemExit("Backtest failed")
+
+              try:
+                  send(
+                      "❌ V6 LITE ERROR\n"
+                      +type(e).__name__
+                      +": "+str(e)[:200]
+                  )
+              except Exception:
+                  pass
+
+              raise SystemExit("V6 Lite failed")
 
           PY
